@@ -31,7 +31,6 @@ import { agentPageHref, type AgentPageRoute, agentSettingsPage } from './agent-p
 import { AgentCollectionPage } from './collection-page'
 import { useAgentSettingsCopy } from './copy'
 import type { AgentRouteOwner } from './data'
-import { AgentHistory } from './history'
 import { LeaveInstructionsDialog } from './instructions-dialog'
 import {
   clearPendingInstructionsNavigation,
@@ -361,7 +360,6 @@ function AgentSettingsContent({
               description={subpage?.description}
               title={subpage?.label ?? agentName}
             />
-            {route.kind === 'chats' && <AgentHistory key={JSON.stringify(owner)} onClose={props.onClose} owner={owner} />}
             {route.kind === 'instructions' && (
               <section className="agent-instructions-page">
                 <AgentInstructionsSettings owner={owner} />
@@ -399,10 +397,6 @@ function subpageLabel(
 ): { label: string; description?: string } | null {
   if (route.kind === 'overview' || route.kind === 'routines') {
     return null
-  }
-
-  if (route.kind === 'chats') {
-    return { description: copy.chatsPageDescription, label: copy.chats }
   }
 
   if (route.kind === 'instructions') {
