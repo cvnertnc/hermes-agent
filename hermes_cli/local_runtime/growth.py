@@ -83,6 +83,30 @@ def maybe_grow_window(model_id: str, *, base_url: str, session_tokens: int,
     if sup is None or not is_managed_endpoint(base_url):
         return None
 
+    # Explicit FFN placement is not automatically recalibrated
+    # for larger context windows.
+    from hermes_cli.local_runtime.overrides import (
+        OverrideValidationError,
+        load_model_override,
+    )
+
+    try:
+        override = load_model_override(model_id)
+    except OverrideValidationError as exc:
+        logger.warning(
+            "growth %s: invalid runtime override: %s",
+            model_id, exc,
+        )
+        return None
+
+    if (override.cpu_ffn_blocks or 0) > 0:
+        logger.debug(
+            "growth %s: explicit CPU FFN placement; "
+            "compression instead of automatic context growth",
+            model_id,
+        )
+        return None
+
     gguf = next((p for p in staged_models() if model_id_from_stem(p.stem) == model_id), None)
     if gguf is None:
         return None
@@ -121,6 +145,14 @@ def maybe_grow_window(model_id: str, *, base_url: str, session_tokens: int,
     # draft included when its running preset has one. Other loaded models still count as held,
     # which errs toward a smaller window.
     running = read_preset_decisions().get(model_id)
+
+    if running is not None and running.manual_ffn:
+        logger.debug(
+            "growth %s: running preset uses explicit FFN placement",
+            model_id,
+        )
+        return None
+
     drafting = running is not None and (running.keys or {}).get("spec-type") == "draft-dflash"
     own_bytes = resident_footprint(gguf, budget, current_window, drafting=drafting) or 0
     live = _launch_budget(budget, own_bytes=own_bytes)

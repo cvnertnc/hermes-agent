@@ -121,31 +121,44 @@ class LaunchPlan:
     profile: ModelProfile | None = None   # as priced at the chosen posture (posture_profile)
 
 
-def posture_profile(profile: ModelProfile, *, mtp_capable: bool, mtp_prefill: bool) -> ModelProfile:
+def posture_profile(profile: ModelProfile, *, mtp_capable: bool, mtp_prefill: bool,
+                    ubatch_size: int | None = None) -> ModelProfile:
     """``profile`` at one launch posture: window-scaled compute buffers grow with the microbatch
     launch_args passes, and MTP runs a second context beside the target."""
     ubatch = PREFILL_UBATCH if mtp_prefill or not mtp_capable else DEFAULT_UBATCH
+    if ubatch_size is not None:
+        ubatch = ubatch_size
     contexts = 2 if mtp_capable else 1
     return replace(profile, window_compute_per_token=profile.window_compute_bytes * ubatch * contexts)
 
 
 def plan_launch(profile: ModelProfile, budget: HardwareBudget, *, mtp_capable: bool = False,
                 fixed_overhead: int = RUNTIME_OVERHEAD_BYTES,
-                requested_window: int | None = None) -> LaunchPlan:
+                requested_window: int | None = None,
+                ubatch_size: int | None = None) -> LaunchPlan:
     """Window first, then prefill; price both postures at the effective window.
 
     A restored window may fit only under lean MTP. Evaluate it before discarding it because
     stacked exceeds memory, and keep deliberate spill when neither posture is resident.
     """
+    if ubatch_size is not None:
+        if type(ubatch_size) is not int or ubatch_size <= 0:
+            raise ValueError("ubatch_size must be a positive integer")
+        if mtp_capable:
+            raise ValueError("Custom ubatch_size is not supported with MTP")
+
     if mtp_capable and profile.kv_scale == 1.0:
         profile = replace(profile, kv_scale=1.2)
 
     initial: dict[bool, WindowDecision | PhysicsRefusal] = {}
 
     def candidate(stacked: bool) -> LaunchPlan:
-        posture = posture_profile(profile, mtp_capable=mtp_capable, mtp_prefill=stacked)
+        posture = posture_profile(
+            profile, mtp_capable=mtp_capable, mtp_prefill=stacked,
+            ubatch_size=ubatch_size)
         overhead = fixed_overhead + ub_logits_bytes(
-            profile.n_vocab, mtp_capable=mtp_capable, mtp_prefill=stacked)
+            profile.n_vocab, mtp_capable=mtp_capable, mtp_prefill=stacked,
+            ubatch_size=ubatch_size)
         decision = initial_window(posture, budget, overhead_bytes=overhead)
         initial[stacked] = decision
         if isinstance(decision, WindowDecision) and requested_window:
@@ -183,7 +196,8 @@ def plan_launch(profile: ModelProfile, budget: HardwareBudget, *, mtp_capable: b
 
 def fit_to_free_memory(plan: LaunchPlan, profile: ModelProfile, live: HardwareBudget, *,
                        mtp_capable: bool = False,
-                       fixed_overhead: int = RUNTIME_OVERHEAD_BYTES) -> LaunchPlan:
+                       fixed_overhead: int = RUNTIME_OVERHEAD_BYTES,
+                       ubatch_size: int | None = None) -> LaunchPlan:
     """Narrow a resident capacity plan to the window the card's free memory holds now.
 
     Only the window moves, and only down to the floor. A plan that already spills keeps its
@@ -194,7 +208,9 @@ def fit_to_free_memory(plan: LaunchPlan, profile: ModelProfile, live: HardwareBu
     decision = plan.decision
     if not isinstance(decision, WindowDecision) or decision.spilled:
         return plan
-    now = plan_launch(profile, live, mtp_capable=mtp_capable, fixed_overhead=fixed_overhead)
+    now = plan_launch(
+        profile, live, mtp_capable=mtp_capable,
+        fixed_overhead=fixed_overhead, ubatch_size=ubatch_size)
     if isinstance(now.decision, WindowDecision) and not now.decision.spilled:
         if now.decision.window >= decision.window:
             return plan
@@ -313,11 +329,19 @@ def launch_args(profile: ModelProfile, decision: WindowDecision, *, flash_attent
     return args
 
 
-def ub_logits_bytes(n_vocab: int, *, mtp_capable: bool, mtp_prefill: bool = False) -> int:
+def ub_logits_bytes(n_vocab: int, *, mtp_capable: bool, mtp_prefill: bool = False,
+                    ubatch_size: int | None = None) -> int:
     """GPU logits/compute-buffer cost of the microbatch posture chosen by launch_args, priced from
     the model's own vocab and calibrated against measured server RSS (Qwen3.8 Q4, both postures,
     three windows)."""
     v = max(0, int(n_vocab))
+    if ubatch_size is not None:
+        if type(ubatch_size) is not int or ubatch_size <= 0:
+            raise ValueError("ubatch_size must be a positive integer")
+        if mtp_capable:
+            raise ValueError("Custom ubatch_size is not supported with MTP")
+        return ubatch_size * v * 4
+
     if mtp_capable and mtp_prefill:
         return int(2048 * v * 4 * 1.5)
     if mtp_capable:

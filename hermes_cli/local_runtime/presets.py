@@ -15,6 +15,15 @@ from hermes_cli.local_runtime.estimator import (
     HardwareBudget, PhysicsRefusal, as_loaded, ctx_bytes, footprint_bytes, profile_from_gguf)
 from hermes_cli.local_runtime.gguf import model_id_from_stem, read_gguf_header
 
+from hermes_cli.local_runtime.overrides import (
+    OverrideValidationError,
+    ResolvedModelOverride,
+    constrain_context_profile,
+    cpu_ffn_override_pattern,
+    load_model_override,
+    resolve_model_override,
+)
+
 logger = logging.getLogger(__name__)
 
 # args list -> INI keys. Flags the policy owns; everything else stays out of the preset.
@@ -31,6 +40,7 @@ class PresetEntry:
     window: int
     spilled: bool
     refusal: str | None = None
+    manual_ffn: bool = False
     keys: dict[str, str] | None = None
 
 
@@ -167,6 +177,54 @@ def _dflash_plan(entry, profile, budget: HardwareBudget, live: HardwareBudget | 
     return plan
 
 
+def _resolve_runtime_override(
+    model_id: str,
+    profile,
+    budget: HardwareBudget,
+    entry,
+    companions: _Companions,
+    *,
+    mtp_capable: bool = False,
+) -> ResolvedModelOverride:
+    """Resolve per-model overrides consistently across planning paths."""
+    return resolve_model_override(
+        load_model_override(model_id),
+        profile,
+        uma=budget.uma,
+        mtp_capable=mtp_capable or _runs_mtp(entry, companions),
+        dflash_capable=(
+            _runs_dflash(entry) is not None
+            or (
+                entry is not None
+                and entry.draft_spec_type == "draft-dspark"
+                and _asset_path(entry.draft) is not None
+            )
+        ),
+    )
+
+
+def _apply_runtime_override(
+    keys: dict[str, str],
+    override: ResolvedModelOverride,
+) -> None:
+    """Apply validated overrides to llama.cpp preset keys."""
+    if override.batch_size is not None:
+        keys["batch-size"] = str(override.batch_size)
+
+    if override.ubatch_size is not None:
+        keys["ubatch-size"] = str(override.ubatch_size)
+
+    if override.cpu_ffn_blocks is not None:
+        pattern = cpu_ffn_override_pattern(
+            list(override.cpu_ffn_blocks)
+        )
+
+        if pattern is None:
+            keys.pop("override-tensor", None)
+        else:
+            keys["override-tensor"] = pattern
+
+
 def preset_for_model(gguf: Path, budget: HardwareBudget,
                      mtp_capable: set[str], *, requested_window: int | None = None,
                      live: HardwareBudget | None = None, residents: int = 1,
@@ -193,16 +251,54 @@ def preset_for_model(gguf: Path, budget: HardwareBudget,
     companions = _companions(entry)
     is_mtp = _runs_mtp(entry, companions) if entry is not None else model_id in mtp_capable
 
+    try:
+        override = _resolve_runtime_override(
+            model_id, profile, budget, entry, companions,
+            mtp_capable=is_mtp,
+        )
+    except OverrideValidationError as exc:
+        return PresetEntry(
+            model_id=model_id,
+            window=0,
+            spilled=False,
+            refusal=f"{model_id}: invalid runtime override: {exc}",
+        )
+
+    profile = constrain_context_profile(profile, override)
     fixed_overhead = RUNTIME_OVERHEAD_BYTES + companions.nbytes
     requested = load_window_overrides().get(model_id) if requested_window is None else requested_window
-    plan = plan_launch(profile, budget, mtp_capable=is_mtp, fixed_overhead=fixed_overhead,
-                       requested_window=requested)
+    plan = plan_launch(
+        profile, budget, mtp_capable=is_mtp,
+        fixed_overhead=fixed_overhead,
+        requested_window=requested,
+        ubatch_size=override.ubatch_size,
+    )
     if live is not None:
-        plan = fit_to_free_memory(plan, profile, live, mtp_capable=is_mtp,
-                                  fixed_overhead=fixed_overhead)
+        plan = fit_to_free_memory(
+            plan, profile, live, mtp_capable=is_mtp,
+            fixed_overhead=fixed_overhead,
+            ubatch_size=override.ubatch_size,
+        )
     decision = plan.decision
     if isinstance(decision, PhysicsRefusal):
         return PresetEntry(model_id=model_id, window=0, spilled=False, refusal=decision.message)
+
+    # Explicit tensor placement cannot be recalibrated by
+    # the automatic live-memory window fitting policy.
+    if (
+        override.cpu_ffn_blocks
+        and live is not None
+        and live.usable_vram_bytes < budget.usable_vram_bytes
+    ):
+        return PresetEntry(
+            model_id=model_id,
+            window=0,
+            spilled=False,
+            refusal=(
+                f"{model_id}: explicit CPU FFN placement requires "
+                "the full planning GPU budget"
+            ),
+        )
 
     dflash = None if decision.spilled else _dflash_plan(
         entry, profile, budget, live, fixed_overhead=fixed_overhead, requested_window=requested,
@@ -215,38 +311,7 @@ def preset_for_model(gguf: Path, budget: HardwareBudget,
         mtp_prefill=plan.mtp_prefill,
         mtp_draft_depth=entry.mtp_draft_depth if entry is not None else 3))
     keys["model"] = str(gguf)
-    # LOCAL PATCH: Qwen3.5-9B on RTX 5060 8GB.
-    if (
-        model_id == "Qwen3.5-9B-Q5_K_M"
-        and profile.architecture == "qwen35"
-        and not budget.uma
-        and "RTX 5060" in budget.gpu_name
-        and decision.window == 65536
-        and decision.spilled
-        and not is_mtp
-        and dflash is None
-        and companions.mmproj is None
-    ):
-        keys["batch-size"] = "2048"
-        keys["ubatch-size"] = "512"
-
-        cpu_ffn_blocks = 4
-
-        recurrent_blocks = [
-            0, 1, 2, 4, 5, 6, 8, 9,
-            10, 12, 13, 14, 16, 17, 18, 20,
-            21, 22, 24, 25, 26, 28, 29, 30,
-        ]
-
-        selected = recurrent_blocks[:cpu_ffn_blocks]
-
-        if selected:
-            pattern = "|".join(map(str, selected))
-            keys["override-tensor"] = (
-                rf"blk\.({pattern})\.ffn_.*\.weight=CPU"
-            )
-        else:
-            keys.pop("override-tensor", None)
+    _apply_runtime_override(keys, override)
     from hermes_cli.local_runtime.hardware import prompt_cache_bytes
     cache = prompt_cache_bytes(live, footprint_bytes(plan.profile, decision.window,
                                                      overhead_bytes=plan.overhead_bytes), residents)
@@ -289,8 +354,13 @@ def preset_for_model(gguf: Path, budget: HardwareBudget,
             keys["spec-type"] = "draft-dspark"
             # Unsloth's measured cliff: acceptance 83% at 2-3 drafts, collapses at 4.
             keys["spec-draft-n-max"] = "3"
-    return PresetEntry(model_id=model_id, window=decision.window,
-                       spilled=decision.spilled, keys=keys)
+    return PresetEntry(
+        model_id=model_id,
+        window=decision.window,
+        spilled=decision.spilled,
+        keys=keys,
+        manual_ffn=bool(override.cpu_ffn_blocks),
+    )
 
 
 def resident_footprint(gguf: Path, budget: HardwareBudget, window: int, *, drafting: bool = False) -> int | None:
@@ -306,6 +376,19 @@ def resident_footprint(gguf: Path, budget: HardwareBudget, window: int, *, draft
         return None
     entry = entry_for_model(model_id)
     companions = _companions(entry)
+
+    try:
+        override = _resolve_runtime_override(
+            model_id, profile, budget, entry, companions,
+        )
+    except OverrideValidationError as exc:
+        logger.warning(
+            "Invalid runtime override for %s: %s",
+            model_id, exc,
+        )
+        return None
+
+    profile = constrain_context_profile(profile, override)
     fixed_overhead = RUNTIME_OVERHEAD_BYTES + companions.nbytes
     if drafting and _runs_dflash(entry) is not None:
         lean = replace(profile, kv_scale=1.0)
@@ -313,7 +396,9 @@ def resident_footprint(gguf: Path, budget: HardwareBudget, window: int, *, draft
                            requested_window=window)
     else:
         plan = plan_launch(profile, budget, mtp_capable=_runs_mtp(entry, companions),
-                           fixed_overhead=fixed_overhead, requested_window=window)
+                           fixed_overhead=fixed_overhead,
+                           requested_window=window,
+                           ubatch_size=override.ubatch_size)
     return footprint_bytes(plan.profile, window, overhead_bytes=plan.overhead_bytes)
 
 
@@ -332,10 +417,25 @@ def _launch_footprint(gguf: Path, budget: HardwareBudget, engine_tag: str | None
         return None
     entry = entry_for_model(model_id)
     companions = _companions(entry)
+
+    try:
+        override = _resolve_runtime_override(
+            model_id, profile, budget, entry, companions,
+        )
+    except OverrideValidationError as exc:
+        logger.warning(
+            "Invalid runtime override for %s: %s",
+            model_id, exc,
+        )
+        return None
+
+    profile = constrain_context_profile(profile, override)
     fixed_overhead = RUNTIME_OVERHEAD_BYTES + companions.nbytes
     requested = load_window_overrides().get(model_id)
     plan = plan_launch(profile, budget, mtp_capable=_runs_mtp(entry, companions),
-                       fixed_overhead=fixed_overhead, requested_window=requested)
+                       fixed_overhead=fixed_overhead,
+                       requested_window=requested,
+                       ubatch_size=override.ubatch_size)
     if isinstance(plan.decision, PhysicsRefusal):
         return None
     # Priced whole even when the plan spills: a spilled model still holds part of its weights on
@@ -423,7 +523,9 @@ def render_presets(entries: list[PresetEntry]) -> str:
         # INI comments preserve non-flag facts atomically with the launch policy.
         sections.append("# hermes-decision: " + json.dumps({
             "model_id": entry.model_id, "window": entry.window,
-            "spilled": entry.spilled, "refusal": entry.refusal}) + "\n")
+            "spilled": entry.spilled,
+            "refusal": entry.refusal,
+            "manual_ffn": entry.manual_ffn}) + "\n")
         if entry.keys is not None:
             body = "\n".join(f"{k} = {v}" for k, v in entry.keys.items())
             sections.append(f"[{entry.model_id}]\n{body}\n")
@@ -455,6 +557,7 @@ def read_preset_decisions(preset_path: Path | None = None) -> dict[str, PresetEn
             out[section] = PresetEntry(
                 model_id=section, window=parser.getint(section, "ctx-size", fallback=0),
                 spilled=recorded.get(section, {}).get("spilled", parser.has_option(section, "override-tensor")),
+                manual_ffn=recorded.get(section, {}).get("manual_ffn", False),
                 keys=dict(parser[section]))
     except Exception as exc:
         logger.debug("preset read-back failed: %s", exc)
