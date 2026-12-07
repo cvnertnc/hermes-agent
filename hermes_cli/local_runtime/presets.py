@@ -215,6 +215,38 @@ def preset_for_model(gguf: Path, budget: HardwareBudget,
         mtp_prefill=plan.mtp_prefill,
         mtp_draft_depth=entry.mtp_draft_depth if entry is not None else 3))
     keys["model"] = str(gguf)
+    # LOCAL PATCH: Qwen3.5-9B on RTX 5060 8GB.
+    if (
+        model_id == "Qwen3.5-9B-Q5_K_M"
+        and profile.architecture == "qwen35"
+        and not budget.uma
+        and "RTX 5060" in budget.gpu_name
+        and decision.window == 65536
+        and decision.spilled
+        and not is_mtp
+        and dflash is None
+        and companions.mmproj is None
+    ):
+        keys["batch-size"] = "2048"
+        keys["ubatch-size"] = "512"
+
+        cpu_ffn_blocks = 4
+
+        recurrent_blocks = [
+            0, 1, 2, 4, 5, 6, 8, 9,
+            10, 12, 13, 14, 16, 17, 18, 20,
+            21, 22, 24, 25, 26, 28, 29, 30,
+        ]
+
+        selected = recurrent_blocks[:cpu_ffn_blocks]
+
+        if selected:
+            pattern = "|".join(map(str, selected))
+            keys["override-tensor"] = (
+                rf"blk\.({pattern})\.ffn_.*\.weight=CPU"
+            )
+        else:
+            keys.pop("override-tensor", None)
     from hermes_cli.local_runtime.hardware import prompt_cache_bytes
     cache = prompt_cache_bytes(live, footprint_bytes(plan.profile, decision.window,
                                                      overhead_bytes=plan.overhead_bytes), residents)
