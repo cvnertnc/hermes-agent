@@ -19,6 +19,34 @@ from hermes_cli.local_runtime.binaries import Engine
 
 
 @pytest.fixture
+def isolated_engine_discovery(monkeypatch):
+    """Keep route contract tests independent of the real PM store."""
+    from hermes_cli.local_runtime import binaries, catalog
+    from hermes_cli.web_routers import local_models
+
+    monkeypatch.setattr(
+        binaries,
+        "installed_engine",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        local_models,
+        "_runtime_target",
+        lambda *args, **kwargs: ("b12144", "cpu"),
+    )
+    monkeypatch.setattr(
+        catalog,
+        "refresh_catalog_soon",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        catalog,
+        "CATALOG",
+        catalog._packaged_catalog(),
+    )
+
+
+@pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     from hermes_cli import web_server
@@ -111,6 +139,7 @@ def test_quickstart_without_recommendation_requires_explicit_choice(client, monk
     assert lm.config_mod.load_config()["local_runtime"]["enabled"] is True
 
 
+@pytest.mark.usefixtures("isolated_engine_discovery")
 def test_quickstart_refuses_when_nothing_fits(client, monkeypatch):
     """Preflight is synchronous: a machine no catalog entry fits gets a 409
     with guidance, not a doomed background job."""

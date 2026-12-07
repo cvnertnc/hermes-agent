@@ -368,7 +368,17 @@ def _packaged_catalog() -> tuple[CatalogEntry, ...]:
     return _load_catalog(json.loads(raw))
 
 
-CATALOG: tuple[CatalogEntry, ...] = _packaged_catalog()
+def _catalog_with_local(
+    base: tuple[CatalogEntry, ...],
+) -> tuple[CatalogEntry, ...]:
+    from hermes_cli.local_runtime.local_catalog import with_local_catalog
+
+    return with_local_catalog(base)
+
+
+CATALOG: tuple[CatalogEntry, ...] = _catalog_with_local(
+    _packaged_catalog()
+)
 
 
 def refresh_catalog(force: bool = False) -> bool:
@@ -386,6 +396,8 @@ def refresh_catalog(force: bool = False) -> bool:
         req = urllib.request.Request(_CATALOG_URL, headers={"User-Agent": "hermes-local-runtime"})
         with urllib.request.urlopen(req, timeout=10) as r:
             fetched = _load_catalog(json.load(r))
+
+        fetched = _catalog_with_local(fetched)
     except Exception as exc:
         logger.debug("catalog refresh skipped: %s", exc)
         return False

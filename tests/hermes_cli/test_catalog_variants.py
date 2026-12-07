@@ -5,8 +5,10 @@ synthetic budgets."""
 from __future__ import annotations
 
 
+import pytest
+
+from hermes_cli.local_runtime import catalog
 from hermes_cli.local_runtime.catalog import (
-    CATALOG,
     catalog_by_id,
     find_entry_for_model,
     select_variant,
@@ -14,6 +16,18 @@ from hermes_cli.local_runtime.catalog import (
 from hermes_cli.local_runtime.estimator import HardwareBudget
 
 GIB = 1 << 30
+
+# These tests cover the shipped catalog, not user additions.
+CATALOG = catalog._packaged_catalog()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_packaged_catalog(monkeypatch):
+    monkeypatch.setattr(
+        catalog,
+        "CATALOG",
+        CATALOG,
+    )
 
 
 def budget(vram_gib: float, ram_gib: float = 64) -> HardwareBudget:

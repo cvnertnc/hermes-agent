@@ -22,6 +22,34 @@ from tests.pm._range_server import dl_server, url as _srv_url
 
 
 @pytest.fixture
+def isolated_engine_discovery(monkeypatch):
+    """Keep route contract tests independent of the real PM store."""
+    from hermes_cli.local_runtime import binaries, catalog
+    from hermes_cli.web_routers import local_models
+
+    monkeypatch.setattr(
+        binaries,
+        "installed_engine",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        local_models,
+        "_runtime_target",
+        lambda *args, **kwargs: ("b12144", "cpu"),
+    )
+    monkeypatch.setattr(
+        catalog,
+        "refresh_catalog_soon",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        catalog,
+        "CATALOG",
+        catalog._packaged_catalog(),
+    )
+
+
+@pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     from hermes_cli import web_server
@@ -51,6 +79,7 @@ def _write_fake_gguf(path: Path, size: int = 1024) -> None:
 # ── status ───────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("isolated_engine_discovery")
 def test_status_shape_and_defaults(client):
     r = client.get("/api/local-models/status")
     assert r.status_code == 200
@@ -63,6 +92,7 @@ def test_status_shape_and_defaults(client):
     assert isinstance(data["models"], list)
 
 
+@pytest.mark.usefixtures("isolated_engine_discovery")
 def test_status_renders_degraded_when_config_cannot_be_read(client, monkeypatch):
     """The status pane is garnish: an unreadable/uninitialized config renders defaults, never a 500."""
     from hermes_cli import config as config_mod
@@ -75,6 +105,7 @@ def test_status_renders_degraded_when_config_cannot_be_read(client, monkeypatch)
     assert r.status_code == 200 and r.json()["enabled"] is False
 
 
+@pytest.mark.usefixtures("isolated_engine_discovery")
 def test_status_lists_staged_models_with_labels(client, tmp_path):
     from hermes_cli.local_runtime.bootstrap import models_dir
 
@@ -87,6 +118,7 @@ def test_status_lists_staged_models_with_labels(client, tmp_path):
     assert row["size_label"].endswith("GB")
 
 
+@pytest.mark.usefixtures("isolated_engine_discovery")
 def test_status_sizes_a_split_model_by_all_its_parts(client):
     """A split's first file can be a metadata stub of a few MB. The row reports the model the user
     has on disk, so a side-loaded split outside the catalog is every part, not part 1."""
@@ -99,6 +131,7 @@ def test_status_sizes_a_split_model_by_all_its_parts(client):
     assert rows["Side-Split"]["size_bytes"] == (4 + 1024) + (4 + 8192)
 
 
+@pytest.mark.usefixtures("isolated_engine_discovery")
 def test_status_tracks_preset_spill_and_restored_window(client, tmp_path, monkeypatch):
     from dataclasses import replace
     from types import SimpleNamespace
@@ -169,6 +202,7 @@ def test_hardware_plain_facts(client):
 # ── catalog ──────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("isolated_engine_discovery")
 def test_catalog_prices_every_entry_for_this_machine(client):
     data = client.get("/api/local-models/catalog").json()
     assert len(data["models"]) >= 3
@@ -243,6 +277,7 @@ def test_quickstart_falls_back_past_entries_that_are_never_recommended(monkeypat
     assert local_models._quickstart_target(explicit, budget)[0].id == bolt.id
 
 
+@pytest.mark.usefixtures("isolated_engine_discovery")
 def test_catalog_never_hides_unaffordable_models(client, monkeypatch):
     """Unaffordable entries stay visible with a plain reason — hiding them
     is how users conclude the feature is broken."""
