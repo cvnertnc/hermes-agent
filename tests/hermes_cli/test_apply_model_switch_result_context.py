@@ -15,7 +15,30 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from hermes_cli.model_switch import ModelSwitchResult
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cli_bootstrap(monkeypatch):
+    """The test runner already provides the dependency environment.
+
+    Importing cli must not activate the production installation or
+    consult its manifest while testing model-switch display behavior.
+    """
+    monkeypatch.setattr(
+        "pm.environments.activate_dependencies",
+        lambda root: None,
+    )
+    monkeypatch.setattr(
+        "hermes_cli.venv_sync.prepare_launch",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "hermes_cli._early_recovery.recover_if_needed",
+        lambda *args, **kwargs: None,
+    )
 
 
 class _FakeModelInfo:

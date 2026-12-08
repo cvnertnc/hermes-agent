@@ -926,6 +926,8 @@ def resolve_display_context_length(
     """
     config_context_length = effective_context_pin(
         config_context_length, model, provider, base_url, configured_model, configured_provider, configured_base_url)
+    from agent.model_metadata_llamacpp import ManagedContextResolutionError
+
     try:
         from agent.model_metadata import get_model_context_length
         ctx = get_model_context_length(
@@ -933,6 +935,13 @@ def resolve_display_context_length(
             custom_providers=custom_providers, config_context_length=config_context_length)
         if ctx:
             return int(ctx)
+    except ManagedContextResolutionError:
+        logger.debug(
+            "Managed runtime context unavailable for %s",
+            model,
+            exc_info=True,
+        )
+        return None
     except Exception:
         pass
     if model_info is not None and model_info.context_window:

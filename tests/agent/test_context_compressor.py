@@ -25,6 +25,27 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 from agent.auxiliary_client import CODEX_STREAM_STALL_MARKER
 import itertools
 
+@pytest.fixture(autouse=True)
+def _isolate_compressor_bootstrap(monkeypatch):
+    """Keep lazy conversation-loop imports in the test environment.
+
+    The test runner has already prepared dependencies. Compression
+    tests must not activate, recover, or relaunch the live installation.
+    """
+    monkeypatch.setattr(
+        "pm.environments.activate_dependencies",
+        lambda root: None,
+    )
+    monkeypatch.setattr(
+        "hermes_cli.venv_sync.prepare_launch",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "hermes_cli._early_recovery.recover_if_needed",
+        lambda *args, **kwargs: None,
+    )
+
+
 _REQ = httpx.Request("POST", "http://x")
 
 

@@ -2226,6 +2226,15 @@ def get_model_context_length(
     ctx = _config_override_context_length(model, base_url, provider, custom_providers)
     if ctx is not None:
         return ctx
+
+    # Managed llama.cpp advertises the training window in /v1/models.
+    # Resolve its allocated runtime window before generic metadata or
+    # persistent caches can substitute that larger value.
+    from agent.model_metadata_llamacpp import managed_runtime_context
+
+    managed_ctx = managed_runtime_context(model, base_url)
+    if managed_ctx is not None:
+        return managed_ctx
     # Malformed URLs (unmatched IPv6 bracket) make urllib.parse raise; treat them as unknown so
     # the inference layer reports the configuration error itself.
     if base_url:
