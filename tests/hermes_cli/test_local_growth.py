@@ -393,3 +393,156 @@ def test_sampling_ladder_file_beats_catalog_beats_nothing(hermes_home, tmp_path,
     off = ini["off-catalog-model"]
     assert "temp" not in off and "top-p" not in off, (
         "no file keys + no catalog entry = llama.cpp defaults, not ours")
+
+
+@pytest.mark.parametrize("device", [None, "auto", "gpu"])
+def test_growth_declines_running_cpu_projector_after_config_change(
+    hermes_home, tmp_path, monkeypatch, device,
+):
+    """Prevent growth when the running preset still uses a CPU projector."""
+    from types import SimpleNamespace
+
+    from hermes_cli.local_runtime import (
+        bootstrap,
+        context_policy,
+        estimator,
+        gguf,
+        growth,
+        hardware,
+        overrides,
+        presets,
+    )
+    from hermes_cli.local_runtime.binaries import runtimes_root
+
+    model_id = "stale-cpu-projector"
+    floor = 65536
+    gib = 1 << 30
+
+    mdir = tmp_path / "models"
+    _stage_fake_gguf(mdir, model_id)
+
+    profile = _tiny_profile(model_id)
+
+    budget = estimator.HardwareBudget(
+        usable_vram_bytes=24 * gib,
+        total_device_bytes=32 * gib,
+        ram_available_bytes=64 * gib,
+    )
+
+    monkeypatch.setattr(
+        bootstrap,
+        "get_supervisor",
+        lambda: SimpleNamespace(is_idle=lambda _: True),
+    )
+
+    monkeypatch.setattr(
+        growth,
+        "is_managed_endpoint",
+        lambda _: True,
+    )
+
+    monkeypatch.setattr(
+        bootstrap,
+        "staged_models",
+        lambda: list(mdir.glob("*.gguf")),
+    )
+
+    monkeypatch.setattr(
+        overrides,
+        "load_model_override",
+        lambda _: overrides.ModelOverride(
+            mmproj_device=device,
+        ),
+    )
+
+    monkeypatch.setattr(
+        gguf,
+        "read_gguf_header",
+        lambda _: _header_stub(),
+    )
+
+    monkeypatch.setattr(
+        estimator,
+        "profile_from_gguf",
+        lambda _: profile,
+    )
+
+    monkeypatch.setattr(
+        hardware,
+        "probe_budget",
+        lambda **kwargs: budget,
+    )
+
+    growth_calls = []
+
+    def grant(*args, **kwargs):
+        growth_calls.append(True)
+        return SimpleNamespace(
+            action="grow",
+            next_window=98304,
+            reason="test growth grant",
+        )
+
+    monkeypatch.setattr(
+        context_policy,
+        "growth_decision",
+        grant,
+    )
+
+    preset_path = runtimes_root() / "presets.ini"
+    preset_path.parent.mkdir(parents=True, exist_ok=True)
+
+    preset_path.write_text(
+        '# hermes-decision: {'
+        '"model_id": "stale-cpu-projector", '
+        '"window": 65536, '
+        '"spilled": false, '
+        '"refusal": null, '
+        '"manual_ffn": false'
+        '}\n\n'
+        '[stale-cpu-projector]\n'
+        'ctx-size = 65536\n'
+        'mmproj-device = none\n'
+        'mmproj = /test/projector.gguf\n',
+        encoding="utf-8",
+    )
+
+    running = presets.read_preset_decisions(
+        preset_path
+    )[model_id]
+
+    assert running.manual_ffn is False
+    assert running.keys["mmproj-device"] == "none"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail(
+            "CPU projector growth must stop before "
+            "memory addback or runtime refresh"
+        )
+
+    monkeypatch.setattr(
+        presets, "resident_footprint", unexpected,
+    )
+
+    monkeypatch.setattr(
+        bootstrap, "_launch_budget", unexpected,
+    )
+
+    monkeypatch.setattr(
+        presets, "preset_for_model", unexpected,
+    )
+
+    monkeypatch.setattr(
+        bootstrap, "refresh_local_runtime", unexpected,
+    )
+
+    result = growth.maybe_grow_window(
+        model_id,
+        base_url="http://127.0.0.1:1/v1",
+        session_tokens=floor,
+        current_window=floor,
+    )
+
+    assert growth_calls == [True]
+    assert result is None
+    assert growth.load_window_overrides() == {}

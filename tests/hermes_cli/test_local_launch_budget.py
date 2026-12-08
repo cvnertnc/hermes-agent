@@ -369,3 +369,117 @@ def test_residency_cap_prices_capacity(hermes_home, monkeypatch, capacity_probe)
     mdir, _gguf = _stage_27b(hermes_home, monkeypatch)
     bootstrap._admitted_models_max(mdir, 4)
     assert capacity_probe == [{"planning": True}]
+
+
+@pytest.mark.parametrize("available_gib,expected_gib", [
+    (0, 0),
+    (4, 4),
+    (16, 16),
+    (32, 32),
+    (512, 256),
+])
+def test_launch_budget_uses_available_host_ram(
+    monkeypatch, available_gib, expected_gib,
+):
+    _card(monkeypatch, 0.0)
+
+    monkeypatch.setattr(
+        hardware,
+        "_ram_bytes",
+        lambda: (512 * GIB, available_gib * GIB),
+    )
+
+    result = hardware.launch_budget(CARD_CAPACITY)
+
+    assert result is not None
+
+    assert result.ram_available_bytes == (
+        expected_gib * GIB
+    )
+
+    assert result.usable_vram_bytes == (
+        CARD_CAPACITY.usable_vram_bytes
+    )
+
+    assert CARD_CAPACITY.ram_available_bytes == (
+        256 * GIB
+    )
+
+
+def test_launch_budget_own_gpu_bytes_not_added_to_ram(
+    monkeypatch,
+):
+    _card(monkeypatch, 10.0)
+
+    monkeypatch.setattr(
+        hardware,
+        "_ram_bytes",
+        lambda: (32 * GIB, 8 * GIB),
+    )
+
+    result = hardware.launch_budget(
+        CARD_CAPACITY,
+        own_bytes=6 * GIB,
+    )
+
+    assert result is not None
+    assert result.ram_available_bytes == 8 * GIB
+
+
+def test_idle_refit_reacts_to_host_ram_change(
+    hermes_home, monkeypatch, capacity_probe,
+):
+    from hermes_cli.local_runtime import bootstrap, presets
+
+    available = [64 * GIB]
+
+    monkeypatch.setattr(
+        hardware,
+        "_ram_bytes",
+        lambda: (256 * GIB, available[0]),
+    )
+
+    path = _booted(
+        hermes_home, monkeypatch, 2.0,
+    )
+
+    router = _Router(
+        path, {MODEL_ID: "unloaded"},
+    )
+
+    bootstrap.refit_idle_presets(router)
+
+    assert router._refit_ram_available == (
+        64 * GIB
+    )
+
+    calls = []
+    original = presets.plan_presets
+
+    def record(*args, **kwargs):
+        calls.append(kwargs["live"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(
+        presets, "plan_presets", record,
+    )
+
+    available[0] = 48 * GIB
+
+    bootstrap.refit_idle_presets(router)
+
+    assert len(calls) == 1
+
+    assert calls[0].ram_available_bytes == (
+        48 * GIB
+    )
+
+    assert router._refit_ram_available == (
+        48 * GIB
+    )
+
+    calls.clear()
+
+    bootstrap.refit_idle_presets(router)
+
+    assert calls == []

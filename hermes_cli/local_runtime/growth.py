@@ -99,6 +99,14 @@ def maybe_grow_window(model_id: str, *, base_url: str, session_tokens: int,
         )
         return None
 
+    if override.mmproj_device == "cpu":
+        logger.debug(
+            "growth %s: CPU projector placement; "
+            "compression instead of automatic context growth",
+            model_id,
+        )
+        return None
+
     if (override.cpu_ffn_blocks or 0) > 0:
         logger.debug(
             "growth %s: explicit CPU FFN placement; "
@@ -149,6 +157,16 @@ def maybe_grow_window(model_id: str, *, base_url: str, session_tokens: int,
     if running is not None and running.manual_ffn:
         logger.debug(
             "growth %s: running preset uses explicit FFN placement",
+            model_id,
+        )
+        return None
+
+    if (
+        running is not None
+        and (running.keys or {}).get("mmproj-device") == "none"
+    ):
+        logger.debug(
+            "growth %s: running preset uses CPU projector placement",
             model_id,
         )
         return None

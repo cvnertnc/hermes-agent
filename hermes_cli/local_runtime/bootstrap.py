@@ -308,7 +308,19 @@ def refit_idle_presets(sup) -> bool:
     if live is None:
         return False
     last = sup._refit_usable
-    if last is not None and abs(live.usable_vram_bytes - last) < _REFIT_STEP_BYTES:
+    last_ram = getattr(sup, "_refit_ram_available", None)
+
+    gpu_unchanged = (
+        last is not None
+        and abs(live.usable_vram_bytes - last) < _REFIT_STEP_BYTES
+    )
+
+    ram_unchanged = (
+        last_ram is not None
+        and abs(live.ram_available_bytes - last_ram) < _REFIT_STEP_BYTES
+    )
+
+    if gpu_unchanged and (live.uma or ram_unchanged):
         return False
     text = render_presets(plan_presets(models_dir(), capacity, live=live, residents=sup.models_max,
                                        engine_tag=_SERVING_ENGINE.tag if _SERVING_ENGINE is not None else None))
@@ -318,6 +330,7 @@ def refit_idle_presets(sup) -> bool:
         if sup.proc is None or sup.proc.poll() is not None or _any_holds_memory(sup):
             return False
         sup._refit_usable = live.usable_vram_bytes
+        sup._refit_ram_available = live.ram_available_bytes
         if text == path.read_text(encoding="utf-8-sig"):
             return False
         from utils import atomic_write_text

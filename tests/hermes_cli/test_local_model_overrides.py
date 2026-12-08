@@ -1344,3 +1344,177 @@ def test_running_manual_ffn_blocks_growth_after_config_change(
     )
 
     assert result is None
+
+
+@pytest.mark.parametrize("device", ["auto", "cpu", "gpu"])
+def test_parse_mmproj_device(device):
+    from hermes_cli.local_runtime.overrides import (
+        parse_model_override,
+    )
+
+    config = {
+        "local_runtime": {
+            "model_overrides": {
+                "vision-model": {
+                    "mmproj_device": device,
+                },
+            },
+        },
+    }
+
+    result = parse_model_override(
+        "vision-model", config,
+    )
+
+    assert result.mmproj_device == device
+
+
+@pytest.mark.parametrize("device", [
+    "CUDA0", "CPU", "GPU", "none",
+    "", True, False, 0, 1, None, [], {},
+])
+def test_invalid_mmproj_device(device):
+    from hermes_cli.local_runtime.overrides import (
+        OverrideValidationError,
+        parse_model_override,
+    )
+
+    config = {
+        "local_runtime": {
+            "model_overrides": {
+                "vision-model": {
+                    "mmproj_device": device,
+                },
+            },
+        },
+    }
+
+    with pytest.raises(OverrideValidationError):
+        parse_model_override("vision-model", config)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_resolve_mmproj_device(hybrid_profile, device):
+    from hermes_cli.local_runtime.overrides import (
+        ModelOverride,
+        resolve_model_override,
+    )
+
+    result = resolve_model_override(
+        ModelOverride(mmproj_device=device),
+        hybrid_profile,
+        mmproj_available=True,
+    )
+
+    assert result.mmproj_device == device
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_mmproj_requires_staged_projector(
+    hybrid_profile, device,
+):
+    from hermes_cli.local_runtime.overrides import (
+        ModelOverride,
+        OverrideValidationError,
+        resolve_model_override,
+    )
+
+    with pytest.raises(
+        OverrideValidationError, match="staged projector",
+    ):
+        resolve_model_override(
+            ModelOverride(mmproj_device=device),
+            hybrid_profile,
+        )
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_explicit_mmproj_rejects_uma(
+    hybrid_profile, device,
+):
+    from hermes_cli.local_runtime.overrides import (
+        ModelOverride,
+        OverrideValidationError,
+        resolve_model_override,
+    )
+
+    with pytest.raises(
+        OverrideValidationError, match="unified memory",
+    ):
+        resolve_model_override(
+            ModelOverride(mmproj_device=device),
+            hybrid_profile,
+            mmproj_available=True,
+            uma=True,
+        )
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},
+    {"uma": True},
+    {"mtp_capable": True},
+    {"dflash_capable": True},
+])
+def test_mmproj_auto_preserves_default_policy(
+    hybrid_profile, kwargs,
+):
+    from hermes_cli.local_runtime.overrides import (
+        ModelOverride,
+        ResolvedModelOverride,
+        resolve_model_override,
+    )
+
+    result = resolve_model_override(
+        ModelOverride(mmproj_device="auto"),
+        hybrid_profile,
+        **kwargs,
+    )
+
+    assert result == ResolvedModelOverride()
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"mtp_capable": True},
+    {"dflash_capable": True},
+])
+def test_explicit_mmproj_preserves_speculation_guard(
+    hybrid_profile, kwargs,
+):
+    from hermes_cli.local_runtime.overrides import (
+        ModelOverride,
+        OverrideValidationError,
+        resolve_model_override,
+    )
+
+    with pytest.raises(OverrideValidationError):
+        resolve_model_override(
+            ModelOverride(mmproj_device="cpu"),
+            hybrid_profile,
+            mmproj_available=True,
+            **kwargs,
+        )
+
+
+def test_resolve_combined_mmproj_and_ffn_override(
+    hybrid_profile,
+):
+    from hermes_cli.local_runtime.overrides import (
+        ModelOverride,
+        resolve_model_override,
+    )
+
+    result = resolve_model_override(
+        ModelOverride(
+            batch_size=2048,
+            ubatch_size=512,
+            cpu_ffn_blocks=4,
+            mmproj_device="cpu",
+        ),
+        hybrid_profile,
+        mmproj_available=True,
+    )
+
+    assert result.batch_size == 2048
+    assert result.ubatch_size == 512
+    assert result.cpu_ffn_blocks == (0, 1, 2, 4)
+    assert result.mmproj_device == "cpu"

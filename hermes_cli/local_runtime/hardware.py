@@ -588,4 +588,13 @@ def launch_budget(capacity: HardwareBudget, *, own_bytes: int = 0) -> HardwareBu
         total, free = device["total"], device["free"]
     others = max(0, total - free - max(0, own_bytes))
     usable = min(capacity.usable_vram_bytes, max(0, total - others - _LAUNCH_HEADROOM))
-    return replace(capacity, usable_vram_bytes=usable)
+    _, ram_available = _ram_bytes()
+
+    return replace(
+        capacity,
+        usable_vram_bytes=usable,
+        ram_available_bytes=min(
+            capacity.ram_available_bytes,
+            max(0, ram_available),
+        ),
+    )

@@ -12,7 +12,8 @@ from pathlib import Path
 from hermes_cli.local_runtime.context_policy import (
     RUNTIME_OVERHEAD_BYTES, fit_to_free_memory, launch_args, plan_launch, ub_logits_bytes)
 from hermes_cli.local_runtime.estimator import (
-    HardwareBudget, PhysicsRefusal, as_loaded, ctx_bytes, footprint_bytes, profile_from_gguf)
+    HardwareBudget, PhysicsRefusal, as_loaded, ctx_bytes,
+    footprint_bytes, physics_check, profile_from_gguf)
 from hermes_cli.local_runtime.gguf import model_id_from_stem, read_gguf_header
 
 from hermes_cli.local_runtime.overrides import (
@@ -74,6 +75,7 @@ class _Companions:
     mmproj: Path | None = None
     mtp_head: Path | None = None
     nbytes: int = 0
+    mmproj_bytes: int = 0
 
 
 def _companions(entry) -> _Companions:
@@ -81,7 +83,12 @@ def _companions(entry) -> _Companions:
         return _Companions()
     mmproj, head = _asset_path(entry.mmproj), _asset_path(entry.mtp_head)
     nbytes = sum(a.size_bytes for a, p in ((entry.mmproj, mmproj), (entry.mtp_head, head)) if p)
-    return _Companions(mmproj=mmproj, mtp_head=head, nbytes=nbytes)
+    return _Companions(
+        mmproj=mmproj,
+        mtp_head=head,
+        nbytes=nbytes,
+        mmproj_bytes=entry.mmproj.size_bytes if mmproj else 0,
+    )
 
 
 def _runs_mtp(entry, companions: _Companions) -> bool:
@@ -191,6 +198,10 @@ def _resolve_runtime_override(
         load_model_override(model_id),
         profile,
         uma=budget.uma,
+        mmproj_available=(
+            companions.mmproj is not None
+            and companions.mmproj.is_file()
+        ),
         mtp_capable=mtp_capable or _runs_mtp(entry, companions),
         dflash_capable=(
             _runs_dflash(entry) is not None
@@ -203,6 +214,48 @@ def _resolve_runtime_override(
     )
 
 
+def _projector_memory(
+    budget: HardwareBudget,
+    companions: _Companions,
+    override: ResolvedModelOverride,
+) -> tuple[HardwareBudget, int, int]:
+    """Separate explicit CPU projector residency from GPU overhead.
+
+    Return the remaining planning budget, GPU-prioritized fixed
+    overhead and separately reserved host bytes. The caller must
+    retain host bytes when reporting the complete footprint.
+    """
+    host_bytes = 0
+
+    if override.mmproj_device == "cpu":
+        host_bytes = companions.mmproj_bytes
+
+        if host_bytes <= 0:
+            raise OverrideValidationError(
+                "Missing CPU projector size metadata"
+            )
+
+        if host_bytes > budget.ram_available_bytes:
+            raise OverrideValidationError(
+                "Insufficient host RAM budget for CPU projector"
+            )
+
+        budget = replace(
+            budget,
+            ram_available_bytes=(
+                budget.ram_available_bytes - host_bytes
+            ),
+        )
+
+    fixed_overhead = (
+        RUNTIME_OVERHEAD_BYTES
+        + companions.nbytes
+        - host_bytes
+    )
+
+    return budget, fixed_overhead, host_bytes
+
+
 def _apply_runtime_override(
     keys: dict[str, str],
     override: ResolvedModelOverride,
@@ -213,6 +266,12 @@ def _apply_runtime_override(
 
     if override.ubatch_size is not None:
         keys["ubatch-size"] = str(override.ubatch_size)
+
+    if override.mmproj_device == "cpu":
+        keys["mmproj-device"] = "none"
+
+    elif override.mmproj_device == "gpu":
+        keys["mmproj-offload"] = "on"
 
     if override.cpu_ffn_blocks is not None:
         pattern = cpu_ffn_override_pattern(
@@ -256,6 +315,13 @@ def preset_for_model(gguf: Path, budget: HardwareBudget,
             model_id, profile, budget, entry, companions,
             mtp_capable=is_mtp,
         )
+        budget, fixed_overhead, host_bytes = _projector_memory(
+            budget, companions, override,
+        )
+        if live is not None:
+            live, _, _ = _projector_memory(
+                live, companions, override,
+            )
     except OverrideValidationError as exc:
         return PresetEntry(
             model_id=model_id,
@@ -265,7 +331,6 @@ def preset_for_model(gguf: Path, budget: HardwareBudget,
         )
 
     profile = constrain_context_profile(profile, override)
-    fixed_overhead = RUNTIME_OVERHEAD_BYTES + companions.nbytes
     requested = load_window_overrides().get(model_id) if requested_window is None else requested_window
     plan = plan_launch(
         profile, budget, mtp_capable=is_mtp,
@@ -282,6 +347,22 @@ def preset_for_model(gguf: Path, budget: HardwareBudget,
     decision = plan.decision
     if isinstance(decision, PhysicsRefusal):
         return PresetEntry(model_id=model_id, window=0, spilled=False, refusal=decision.message)
+
+    # A capacity plan that spills normally survives live fitting.
+    # Explicit CPU projector placement still needs its host reserve
+    # and the remaining model to fit the supplied live budget.
+    if host_bytes and live is not None:
+        refusal = physics_check(
+            plan.profile, live, decision.window,
+            overhead_bytes=plan.overhead_bytes,
+        )
+        if refusal is not None:
+            return PresetEntry(
+                model_id=model_id,
+                window=0,
+                spilled=False,
+                refusal=refusal.message,
+            )
 
     # Explicit tensor placement cannot be recalibrated by
     # the automatic live-memory window fitting policy.
@@ -314,7 +395,7 @@ def preset_for_model(gguf: Path, budget: HardwareBudget,
     _apply_runtime_override(keys, override)
     from hermes_cli.local_runtime.hardware import prompt_cache_bytes
     cache = prompt_cache_bytes(live, footprint_bytes(plan.profile, decision.window,
-                                                     overhead_bytes=plan.overhead_bytes), residents)
+                                                     overhead_bytes=plan.overhead_bytes) + host_bytes, residents)
     if cache is not None:
         keys["cache-ram"] = str(cache >> 20)  # MiB; 0 turns the cache off
     if profile.lazy_bytes:
@@ -381,6 +462,9 @@ def resident_footprint(gguf: Path, budget: HardwareBudget, window: int, *, draft
         override = _resolve_runtime_override(
             model_id, profile, budget, entry, companions,
         )
+        budget, fixed_overhead, host_bytes = _projector_memory(
+            budget, companions, override,
+        )
     except OverrideValidationError as exc:
         logger.warning(
             "Invalid runtime override for %s: %s",
@@ -389,7 +473,6 @@ def resident_footprint(gguf: Path, budget: HardwareBudget, window: int, *, draft
         return None
 
     profile = constrain_context_profile(profile, override)
-    fixed_overhead = RUNTIME_OVERHEAD_BYTES + companions.nbytes
     if drafting and _runs_dflash(entry) is not None:
         lean = replace(profile, kv_scale=1.0)
         plan = plan_launch(lean, budget, fixed_overhead=fixed_overhead + _dflash_extra_bytes(entry, lean),
@@ -399,7 +482,13 @@ def resident_footprint(gguf: Path, budget: HardwareBudget, window: int, *, draft
                            fixed_overhead=fixed_overhead,
                            requested_window=window,
                            ubatch_size=override.ubatch_size)
-    return footprint_bytes(plan.profile, window, overhead_bytes=plan.overhead_bytes)
+    return (
+        footprint_bytes(
+            plan.profile, window,
+            overhead_bytes=plan.overhead_bytes,
+        )
+        + host_bytes
+    )
 
 
 def _launch_footprint(gguf: Path, budget: HardwareBudget, engine_tag: str | None = None) -> int | None:
@@ -422,6 +511,9 @@ def _launch_footprint(gguf: Path, budget: HardwareBudget, engine_tag: str | None
         override = _resolve_runtime_override(
             model_id, profile, budget, entry, companions,
         )
+        budget, fixed_overhead, host_bytes = _projector_memory(
+            budget, companions, override,
+        )
     except OverrideValidationError as exc:
         logger.warning(
             "Invalid runtime override for %s: %s",
@@ -430,7 +522,6 @@ def _launch_footprint(gguf: Path, budget: HardwareBudget, engine_tag: str | None
         return None
 
     profile = constrain_context_profile(profile, override)
-    fixed_overhead = RUNTIME_OVERHEAD_BYTES + companions.nbytes
     requested = load_window_overrides().get(model_id)
     plan = plan_launch(profile, budget, mtp_capable=_runs_mtp(entry, companions),
                        fixed_overhead=fixed_overhead,
@@ -449,7 +540,7 @@ def _launch_footprint(gguf: Path, budget: HardwareBudget, engine_tag: str | None
     if dflash is not None:
         price = max(price, footprint_bytes(dflash.profile, dflash.decision.window,
                                            overhead_bytes=dflash.overhead_bytes))
-    return price
+    return price + host_bytes
 
 
 def admitted_residency_count(models_dir: Path, budget: HardwareBudget, configured: int,
@@ -475,6 +566,18 @@ def admitted_residency_count(models_dir: Path, budget: HardwareBudget, configure
         return configured
     largest = 0
     for gguf in staged_in(models_dir):
+        # Explicit host projector placement has not been calibrated
+        # for concurrent resident models. Keep the conservative cap.
+        try:
+            override = load_model_override(
+                model_id_from_stem(gguf.stem)
+            )
+        except OverrideValidationError:
+            continue
+
+        if override.mmproj_device == "cpu":
+            return 1
+
         need = _launch_footprint(gguf, budget, engine_tag)
         if need:
             largest = max(largest, need)

@@ -17,12 +17,20 @@ class ModelOverride:
     batch_size: int | None = None
     ubatch_size: int | None = None
     cpu_ffn_blocks: int | None = None
+    mmproj_device: str | None = None
 
 
 _SUPPORTED_KEYS = frozenset({
     "batch_size",
     "ubatch_size",
     "cpu_ffn_blocks",
+    "mmproj_device",
+})
+
+_MMPROJ_DEVICES = frozenset({
+    "auto",
+    "cpu",
+    "gpu",
 })
 
 
@@ -60,9 +68,21 @@ def parse_model_override(
             f"{model_id}: unknown override fields: {names}"
         )
 
-    values: dict[str, int] = {}
+    values: dict[str, int | str] = {}
 
     for key, value in raw.items():
+        if key == "mmproj_device":
+            if (
+                not isinstance(value, str)
+                or value not in _MMPROJ_DEVICES
+            ):
+                raise OverrideValidationError(
+                    f"{model_id}: mmproj_device must be "
+                    "auto, cpu, or gpu"
+                )
+            values[key] = value
+            continue
+
         minimum = 0 if key == "cpu_ffn_blocks" else 1
 
         if type(value) is not int or value < minimum:
@@ -215,6 +235,7 @@ class ResolvedModelOverride:
     batch_size: int | None = None
     ubatch_size: int | None = None
     cpu_ffn_blocks: tuple[int, ...] | None = None
+    mmproj_device: str | None = None
 
 
 def resolve_model_override(
@@ -224,8 +245,23 @@ def resolve_model_override(
     uma: bool = False,
     mtp_capable: bool = False,
     dflash_capable: bool = False,
+    mmproj_available: bool = False,
 ) -> ResolvedModelOverride:
     """Resolve configuration against model and runtime capabilities."""
+    from dataclasses import replace
+
+    if override.mmproj_device is not None and (
+        not isinstance(override.mmproj_device, str)
+        or override.mmproj_device not in _MMPROJ_DEVICES
+    ):
+        raise OverrideValidationError(
+            "mmproj_device must be auto, cpu, or gpu"
+        )
+
+    # Explicit auto is identical to the original placement policy.
+    if override.mmproj_device == "auto":
+        override = replace(override, mmproj_device=None)
+
     if override == ModelOverride():
         return ResolvedModelOverride()
 
@@ -234,6 +270,18 @@ def resolve_model_override(
             "Manual runtime overrides are not supported "
             "with MTP or DFlash"
         )
+
+    if override.mmproj_device is not None:
+        if not mmproj_available:
+            raise OverrideValidationError(
+                "Explicit MMProj placement requires "
+                "a staged projector"
+            )
+        if uma:
+            raise OverrideValidationError(
+                "Explicit MMProj placement is not supported "
+                "on unified memory"
+            )
 
     batch = None
     ubatch = None
@@ -265,6 +313,7 @@ def resolve_model_override(
         cpu_ffn_blocks=(
             None if blocks is None else tuple(blocks)
         ),
+        mmproj_device=override.mmproj_device,
     )
 
 
