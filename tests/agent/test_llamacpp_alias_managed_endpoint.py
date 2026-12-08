@@ -50,6 +50,31 @@ def managed_server(monkeypatch):
     aux._client_cache.clear()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_managed_alias_transport(monkeypatch):
+    """Isolate SDK construction from installed PM state."""
+    import httpx
+
+    def reject_request(request):
+        raise AssertionError(
+            "Unexpected HTTP request during managed alias resolution"
+        )
+
+    def client_kwargs(_base_url, *, async_mode=False):
+        transport = httpx.MockTransport(reject_request)
+        client_type = httpx.AsyncClient if async_mode else httpx.Client
+        return {
+            "http_client": client_type(
+                transport=transport,
+                trust_env=False,
+            )
+        }
+
+    monkeypatch.setattr(
+        aux, "_openai_http_client_kwargs", client_kwargs,
+    )
+
+
 def test_fallback_resolution_uses_live_managed_server_or_nothing(managed_server):
     managed_server(18001, "key-a")
     client, model = aux.resolve_provider_client("llamacpp", model=MODEL, raw_codex=True)

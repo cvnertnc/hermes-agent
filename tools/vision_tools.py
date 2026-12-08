@@ -928,6 +928,30 @@ async def vision_analyze_tool(
         analysis = await _call_vision_llm(
             call_kwargs, "Vision LLM returned empty content, retrying once", response)
         return analysis, _build_scale_note(_scale_info or None, prepared.crop_offset or None)
+    from copy import deepcopy
+
+    from agent.auxiliary_task_config import (
+        _SESSION_AUXILIARY,
+        _get_auxiliary_task_config,
+        session_auxiliary_scope,
+    )
+
+    vision_config = deepcopy(_get_auxiliary_task_config("vision"))
+
+    if vision_config.get("local_only") is True:
+        scoped_auxiliary = _SESSION_AUXILIARY.get()
+
+        if scoped_auxiliary is None:
+            from hermes_cli.config import load_config_readonly
+
+            scoped_auxiliary = load_config_readonly().get("auxiliary", {})
+
+        snapshot = deepcopy(scoped_auxiliary or {})
+        snapshot["vision"] = vision_config
+
+        with session_auxiliary_scope(snapshot):
+            return await _run_analysis("image", image_url, user_prompt, model, stage)
+
     return await _run_analysis("image", image_url, user_prompt, model, stage)
 
 
@@ -943,7 +967,12 @@ def check_video_requirements() -> bool:
     from agent.auxiliary_client import aux_probe_mode, resolve_vision_provider_client
     # No blanket except: a resolver crash must reach the registry, which logs it with a
     # traceback; a swallowed exception reads as "no vision backend configured" (#87950).
+    from agent.auxiliary_vision_policy import vision_local_only
+
     with aux_probe_mode():
+        if vision_local_only():
+            return resolve_vision_provider_client()[1] is not None
+
         return any(
             resolve_vision_provider_client(**kw)[1] is not None for kw in ({}, {"provider": "auto"})
         )

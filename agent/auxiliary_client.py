@@ -5439,6 +5439,89 @@ def _vision_auto_route(
 _ZAI_OPENAI_VISION_URLS = ("https://open.bigmodel.cn/api/paas/v4", "https://api.z.ai/api/paas/v4")
 
 
+def resolve_managed_vision_client(
+    provider: Optional[str],
+    model: Optional[str],
+    base_url: Optional[str],
+    *,
+    async_mode: bool = False,
+) -> tuple[Optional[str], Optional[Any], Optional[str]]:
+    """Strict managed vision client without generic provider discovery."""
+    from agent.auxiliary_vision_policy import strict_managed_vision_route
+
+    route = strict_managed_vision_route(provider, model, base_url)
+    if route is None:
+        return "llamacpp", None, None
+
+    owned_url, owned_key, model_id = route
+
+    if _aux_probe_active():
+        client = _AuxProbeClientStub(
+            api_key=owned_key,
+            base_url=owned_url,
+        )
+        return "llamacpp", client, model_id
+
+    import httpx
+    from openai import AsyncOpenAI
+
+    current_loop = _current_event_loop() if async_mode else None
+
+    if async_mode and (
+        current_loop is None or current_loop.is_closed()
+    ):
+        return "llamacpp", None, None
+
+    cache_key = (
+        hermes_home_key(),
+        "managed-vision-strict",
+        async_mode,
+        owned_url,
+        _runtime_cache_discriminator("api_key", owned_key),
+        model_id,
+        current_loop,
+    )
+
+    with _client_cache_lock:
+        cached = _client_cache.get(cache_key)
+        if cached is not None:
+            return "llamacpp", cached[0], model_id
+
+    http_client_type = (
+        httpx.AsyncClient if async_mode else httpx.Client
+    )
+    sdk_client_type = AsyncOpenAI if async_mode else OpenAI
+
+    client = sdk_client_type(
+        api_key=owned_key,
+        base_url=owned_url,
+        max_retries=0,
+        http_client=http_client_type(
+            trust_env=False,
+            follow_redirects=False,
+        ),
+    )
+
+    with _client_cache_lock:
+        cached = _client_cache.get(cache_key)
+        if cached is None:
+            while len(_client_cache) >= _CLIENT_CACHE_MAX_SIZE:
+                del _client_cache[next(iter(_client_cache))]
+
+            _client_cache[cache_key] = (
+                client, model_id, current_loop,
+            )
+
+    if cached is not None:
+        # Only close the unused race loser.
+        _close_cached_client(
+            client, close_async=async_mode,
+        )
+        client = cached[0]
+
+    return "llamacpp", client, model_id
+
+
 def resolve_vision_provider_client(
     provider: Optional[str] = None, model: Optional[str] = None, *, base_url: Optional[str] = None,
     api_key: Optional[str] = None, async_mode: bool = False,
@@ -5453,6 +5536,16 @@ def resolve_vision_provider_client(
     requested, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
         "vision", provider, model, base_url, api_key
     )
+    from agent.auxiliary_vision_policy import vision_local_only
+
+    if vision_local_only():
+        return resolve_managed_vision_client(
+            requested,
+            resolved_model,
+            resolved_base_url,
+            async_mode=async_mode,
+        )
+
     # The raw name keeps a llama.cpp alias distinguishable from bare ``custom`` for the last resolve.
     raw_requested, requested = requested, _normalize_vision_provider(requested)
     if resolved_base_url:
@@ -7148,16 +7241,41 @@ def _resolve_call_client(
     api_key: Optional[str], resolved_provider: str, resolved_model: Optional[str],
     resolved_base_url: Optional[str], resolved_api_key: Optional[str],
     resolved_api_mode: Optional[str], main_runtime: Optional[dict[str, Any]], async_mode: bool,
+    local_only: bool = False,
 ) -> _ResolvedAuxRoute:
     """Resolve the client for one aux call: vision chain, or cached text client with the
     explicit-provider fallback_chain / auto-chain rescue; RuntimeError when nothing is configured."""
     effective_provider = resolved_provider
+    if task == "vision" and local_only:
+        effective_provider, client, final_model = resolve_managed_vision_client(
+            resolved_provider,
+            resolved_model,
+            resolved_base_url,
+            async_mode=async_mode,
+        )
+        if client is None:
+            raise AuxiliaryClientUnavailable(
+                "Managed local vision is unavailable; "
+                "external provider fallback is disabled."
+            )
+        return _ResolvedAuxRoute(
+            client, final_model, "llamacpp", "llamacpp",
+        )
+
     if task == "vision":
         effective_provider, client, final_model = resolve_vision_provider_client(
             provider=resolved_provider if resolved_provider != "auto" else provider,
             model=resolved_model or model, base_url=resolved_base_url or base_url,
             api_key=resolved_api_key or api_key, async_mode=async_mode, main_runtime=main_runtime,
         )
+        from agent.auxiliary_vision_policy import vision_local_only
+
+        if client is None and vision_local_only(task):
+            raise AuxiliaryClientUnavailable(
+                "Managed local vision is unavailable; "
+                "external provider fallback is disabled."
+            )
+
         if client is None and resolved_provider != "auto" and not resolved_base_url:
             logger.warning("Vision provider %s unavailable, falling back to auto vision backends",
                            resolved_provider)
@@ -7216,6 +7334,7 @@ class _PreparedAuxRequest(NamedTuple):
     effective_timeout: float
     effective_extra_body: dict[str, Any]
     base_info: str
+    vision_local_only: bool = False
 
 
 def _prepare_aux_request(
@@ -7231,6 +7350,10 @@ def _prepare_aux_request(
     back to the resolved base_url when the client exposes none."""
     resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
         task, provider, model, base_url, api_key)
+    from agent.auxiliary_vision_policy import vision_local_only
+
+    local_only = vision_local_only(task)
+
     if api_mode:
         resolved_api_mode = api_mode
     effective_extra_body = _get_task_extra_body(task)
@@ -7240,6 +7363,7 @@ def _prepare_aux_request(
         resolved_provider=resolved_provider, resolved_model=resolved_model,
         resolved_base_url=resolved_base_url, resolved_api_key=resolved_api_key,
         resolved_api_mode=resolved_api_mode, main_runtime=main_runtime, async_mode=async_mode,
+        local_only=local_only,
     )
     effective_timeout = _effective_aux_timeout(task, timeout)
     # Codex-Responses-only: real SDK clients reject an unrecognized ``no_progress_timeout``
@@ -7283,7 +7407,7 @@ def _prepare_aux_request(
     return _PreparedAuxRequest(
         client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, effective_timeout,
-        effective_extra_body, base_info)
+        effective_extra_body, base_info, local_only)
 
 
 def _outcome(call: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, Optional[Exception]]:
@@ -7715,6 +7839,7 @@ def _aux_recovery_ladder(
     resolved_base_url: Optional[str], resolved_api_key: Optional[str],
     resolved_api_mode: Optional[str], final_model: Optional[str], max_tokens: Optional[int],
     main_runtime: Optional[dict[str, Any]], route_info: Optional[dict[str, str]],
+    vision_local_only: bool = False,
 ):
     """Ordered recovery rungs after the primary request failed (generator): parameter
     strips → Nous heal/refresh → credential refresh/pool rotation → provider fallback.
@@ -7729,17 +7854,23 @@ def _aux_recovery_ladder(
         _failure(route, first_err), route, kwargs, max_tokens)
     if first_err is None:
         return resp
-    client_is_nous = (resolved_provider == "nous"
-                      or base_url_host_matches(base_info, "inference-api.nousresearch.com"))
-    resp, first_err = yield from _ladder_nous_rungs(first_err, route, kwargs, client_is_nous, repairs)
-    if first_err is None:
-        return resp
-    resp, first_err = yield from _ladder_credential_rungs(first_err, route, kwargs, client_is_nous, repairs)
-    if first_err is None:
-        return resp
-    resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
-    if resp is not None:
-        return resp
+    if not vision_local_only:
+        client_is_nous = (resolved_provider == "nous"
+                          or base_url_host_matches(base_info, "inference-api.nousresearch.com"))
+        resp, first_err = yield from _ladder_nous_rungs(first_err, route, kwargs, client_is_nous, repairs)
+        if first_err is None:
+            return resp
+        resp, first_err = yield from _ladder_credential_rungs(first_err, route, kwargs, client_is_nous, repairs)
+        if first_err is None:
+            return resp
+        resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
+        if resp is not None:
+            return resp
+    else:
+        logger.warning(
+            "Managed local vision failed; "
+            "external provider recovery is disabled."
+        )
     # Connection/timeout errors poison the cached client (closed transport, half-read
     # stream); evict so the next aux call rebuilds a fresh one.
     # Reached only when no fallback answered, so the next auxiliary call rebuilds a fresh
@@ -7934,7 +8065,8 @@ def _start_recovery_ladder(
         resolved_model=req.resolved_model, resolved_base_url=req.resolved_base_url,
         resolved_api_key=req.resolved_api_key, resolved_api_mode=req.resolved_api_mode,
         final_model=req.final_model, max_tokens=retry_kwargs["max_tokens"],
-        main_runtime=retry_kwargs["main_runtime"], route_info=route_info)
+        main_runtime=retry_kwargs["main_runtime"], route_info=route_info,
+        vision_local_only=req.vision_local_only)
 
 
 def _call_llm_impl(
@@ -7961,6 +8093,11 @@ def _call_llm_impl(
     # Streaming path (MoA aggregator): return the raw SDK stream, skipping validation and the fallback
     # chain (they assume a complete response); only a credential refusal before delivery is recovered.
     if stream:
+        if req.vision_local_only:
+            raise AuxiliaryClientUnavailable(
+                "Raw streaming is not supported by "
+                "strict managed local vision."
+            )
         kwargs["stream"] = True
         if stream_options:
             kwargs["stream_options"] = stream_options

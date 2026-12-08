@@ -90,6 +90,35 @@ def _fresh_modules():
     _drop_reload_targets()
 
 
+def _isolate_aux_http_transport(monkeypatch):
+    """Keep real SDK client construction isolated from installed PM state."""
+    import importlib
+
+    import httpx
+
+    aux = importlib.import_module("agent.auxiliary_client")
+
+    def reject_request(request):
+        raise AssertionError(
+            "Unexpected HTTP request during vision route resolution: "
+            f"{request.method} {request.url.host}"
+        )
+
+    def client_kwargs(_base_url, *, async_mode=False):
+        transport = httpx.MockTransport(reject_request)
+        client_type = httpx.AsyncClient if async_mode else httpx.Client
+        return {
+            "http_client": client_type(
+                transport=transport,
+                trust_env=False,
+            )
+        }
+
+    monkeypatch.setattr(
+        aux, "_openai_http_client_kwargs", client_kwargs,
+    )
+
+
 def _seed_models_dev(monkeypatch, registry: dict) -> None:
     """Serve ``registry`` as the in-memory models.dev catalog (fresh, so no fetch is attempted).
 
@@ -155,6 +184,7 @@ auxiliary:
 """)
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         _fresh_modules()
+        _isolate_aux_http_transport(monkeypatch)
 
         from agent.auxiliary_client import resolve_vision_provider_client
         from urllib.parse import urlparse
@@ -232,6 +262,7 @@ model:
         # Non-empty, so the cache counts as fresh and nothing is fetched; no Kimi entry, so capability is unknown.
         _seed_models_dev(monkeypatch, {"anthropic": {"id": "anthropic", "models": {}}})
         _fresh_modules()
+        _isolate_aux_http_transport(monkeypatch)
 
         from agent.auxiliary_client import resolve_vision_provider_client
         provider, client, model = resolve_vision_provider_client(provider="auto")

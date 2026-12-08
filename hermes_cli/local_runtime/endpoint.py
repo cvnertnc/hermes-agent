@@ -79,11 +79,22 @@ def managed_root() -> tuple[str, str] | None:
     return None
 
 
+class _RejectManagedRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward managed runtime credentials through redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def managed_get_json(base: str, api_key: str, route: str, timeout_s: float) -> object:
     """Authenticated GET against the managed router; raises on any transport/decode failure."""
     req = urllib.request.Request(f"{base}{route}",
                                  headers={"Authorization": f"Bearer {api_key}"})
-    with urllib.request.urlopen(req, timeout=timeout_s) as r:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _RejectManagedRedirect(),
+    )
+    with opener.open(req, timeout=timeout_s) as r:
         return json.loads(r.read())
 
 

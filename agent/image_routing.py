@@ -413,7 +413,27 @@ def decide_image_input_mode(
     mode_cfg = _coerce_mode(_dict_or_empty(_dict_or_empty(cfg).get("agent")).get("image_input_mode"))
     if mode_cfg != "auto":
         return mode_cfg
-    if _explicit_aux_vision_override(cfg):  # auto: an explicit auxiliary.vision backend wins
+    if _explicit_aux_vision_override(cfg):
+        # Preserve the explicit auxiliary route unless the operator opts
+        # into native vision on the verified managed runtime.
+        from agent.auxiliary_vision_policy import (
+            prefer_managed_native_vision,
+            vision_prefers_native,
+        )
+
+        if vision_prefers_native(cfg):
+            override = _supports_vision_override(
+                cfg, provider, model,
+                requested_provider=requested_provider,
+            )
+            if override is not False and prefer_managed_native_vision(
+                provider,
+                model,
+                _resolve_inference_base_url(cfg, provider),
+                cfg,
+            ):
+                return "native"
+
         return "text"
     # Keep the three-argument call contract for callers/tests that replace the lookup hook.
     extra = {"requested_provider": requested_provider} if requested_provider else {}
